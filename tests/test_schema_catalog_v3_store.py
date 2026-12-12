@@ -171,7 +171,7 @@ int main(int argc, char** argv) {
             f'target_include_directories(schema_v3_store_probe PRIVATE "{(ROOT / "src").as_posix()}")\n'
         )
         build = configure_and_build(tmp_path, cmake)
-        executable = find_executable(build, "schema_v3_store_probe")
+        executable = find_executable(build, "schema_v3_store_probe", configuration="Debug")
         db_prefix = tmp_path / "catalog_fixture"
         run = subprocess.run(
             [str(executable), str(db_prefix)], capture_output=True, text=True,

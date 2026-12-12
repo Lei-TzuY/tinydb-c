@@ -149,7 +149,7 @@ int main(void) {
             capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=120,
         )
         assert compiled.returncode == 0, compiled.stdout + compiled.stderr
-        executable = find_executable(build, "schema_v3_runtime_probe")
+        executable = find_executable(build, "schema_v3_runtime_probe", configuration="Debug")
         run = subprocess.run(
             [str(executable)], capture_output=True, text=True,
             encoding="utf-8", errors="ignore", timeout=30,

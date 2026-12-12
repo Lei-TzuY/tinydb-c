@@ -122,7 +122,7 @@ int main(void) {
         assert cfg.returncode == 0, cfg.stdout + cfg.stderr
         comp = subprocess.run(["cmake", "--build", str(build), "--config", "Debug"], capture_output=True, text=True, timeout=120)
         assert comp.returncode == 0, comp.stdout + comp.stderr
-        exe = find_executable(build, "v3_production_probe")
+        exe = find_executable(build, "v3_production_probe", configuration="Debug")
         run = subprocess.run([str(exe)], cwd=tmp_path, capture_output=True, text=True, timeout=30)
         assert run.returncode == 0, run.stdout + run.stderr
         for token in ["production_v3_upgrade=yes", "generation_diff=yes", "append_identity=yes"]:

@@ -127,7 +127,7 @@ int main(void) {
             f'target_include_directories(schema_generation_probe PRIVATE "{(ROOT / "src").as_posix()}")\n'
         )
         build = configure_and_build(tmp_path, cmake)
-        executable = find_executable(build, "schema_generation_probe")
+        executable = find_executable(build, "schema_generation_probe", configuration="Debug")
         run = subprocess.run(
             [str(executable)], capture_output=True, text=True,
             encoding="utf-8", errors="ignore", timeout=30,

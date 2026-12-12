@@ -159,7 +159,7 @@ int main(void) {
         assert configure.returncode == 0, configure.stdout + configure.stderr
         compiled = subprocess.run(["cmake", "--build", str(build), "--config", "Debug"], capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=120)
         assert compiled.returncode == 0, compiled.stdout + compiled.stderr
-        executable = find_executable(build, "v2_shape_compat")
+        executable = find_executable(build, "v2_shape_compat", configuration="Debug")
         run = subprocess.run([str(executable)], capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=30)
         assert run.returncode == 0, run.stdout + run.stderr
         for token in ["v2_bytes_identical=yes", "legacy_decode_compatible=yes", "different_schema_shapes=yes"]:

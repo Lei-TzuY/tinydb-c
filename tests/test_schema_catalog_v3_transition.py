@@ -100,7 +100,7 @@ int main(void) {
         assert cfg.returncode == 0, cfg.stdout + cfg.stderr
         comp = subprocess.run(["cmake", "--build", str(build), "--config", "Debug"], capture_output=True, text=True, timeout=120)
         assert comp.returncode == 0, comp.stdout + comp.stderr
-        exe = find_executable(build, "v3_transition_probe")
+        exe = find_executable(build, "v3_transition_probe", configuration="Debug")
         run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
         assert run.returncode == 0, run.stdout + run.stderr
         for token in ["rename_preserves_generation=yes", "root_shape_change_advances_once=yes", "append_identity=yes", "drop_overflow_fail_closed=yes"]:

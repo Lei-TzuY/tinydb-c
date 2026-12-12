@@ -120,7 +120,7 @@ int main(void) {
         assert configure.returncode == 0, configure.stdout + configure.stderr
         compiled = subprocess.run(["cmake", "--build", str(build), "--config", "Debug"], capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=120)
         assert compiled.returncode == 0, compiled.stdout + compiled.stderr
-        executable = find_executable(build, "schema_shape_probe")
+        executable = find_executable(build, "schema_shape_probe", configuration="Debug")
         run = subprocess.run([str(executable)], capture_output=True, text=True, encoding="utf-8", errors="ignore", timeout=30)
         assert run.returncode == 0, run.stdout + run.stderr
         for token in ["different_schema_shapes=yes", "bounds_fail_closed=yes", "trailing_rejected=yes"]:

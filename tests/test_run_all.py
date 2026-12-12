@@ -104,3 +104,18 @@ def test_missing_pytest_fails_with_install_instruction(tmp_path):
 def test_no_suites_is_an_error(tmp_path):
     code, output = run_fixture(tmp_path, {})
     assert code != 0 and "no Tiny Database test suites found" in output
+
+
+def test_class_only_failure_is_collected(tmp_path):
+    code, output = run_fixture(tmp_path, {
+        "test_class.py": "class TestProbe:\n    def test_failure(self):\n        assert False, 'CLASS_FAILURE'\n",
+    })
+    assert code != 0 and "CLASS_FAILURE" in output
+    assert "0 passed, 1 failed" in output
+
+
+def test_guard_omitting_function_fails_closed(tmp_path):
+    code, output = run_fixture(tmp_path, {
+        "test_mixed.py": "def test_omitted():\n    assert False\nif __name__ == '__main__':\n    print('entry point')\n",
+    })
+    assert code != 0 and "ambiguous guarded test suite" in output
