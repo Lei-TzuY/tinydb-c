@@ -1,121 +1,103 @@
-"""Exercise the real runner against isolated passing and failing suites."""
-
+"""End-to-end subprocess checks for the explicit execution contract."""
+import hashlib
+import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 
+import pytest
+
 RUNNER = Path(__file__).with_name("run_all.py")
 
 
-def run_fixture(tmp_path, suites, without_pytest=False):
+def run_fixture(tmp_path, suites, modes=None, without_pytest=False, corrupt=False):
     tests = tmp_path / "tests"
     tests.mkdir()
     shutil.copyfile(RUNNER, tests / "run_all.py")
     for name, source in suites.items():
         (tests / name).write_text(source, encoding="utf-8")
-    command = [sys.executable]
+    legacy = {name: {"mode": mode, "sha256": hashlib.sha256(suites[name].encode()).hexdigest()}
+              for name, mode in (modes or {}).items()}
+    if corrupt:
+        next(iter(legacy.values()))["sha256"] = "bad"
+    (tests / "suite_contract.json").write_text(json.dumps({"schema": 1, "legacy": legacy}))
+    receipt = tmp_path / "receipt.json"
     environment = os.environ.copy()
+    environment["TINYDB_SUITE_RECEIPT"] = str(receipt)
+    command = [sys.executable]
     if without_pytest:
         command.append("-S")
         environment.pop("PYTHONPATH", None)
-    command.append(str(tests / "run_all.py"))
-    result = subprocess.run(command, cwd=tmp_path, env=environment,
-                            capture_output=True, text=True, timeout=60)
-    return result.returncode, result.stdout + result.stderr
+    result = subprocess.run(command + [str(tests / "run_all.py")], cwd=tmp_path,
+                            env=environment, capture_output=True, text=True, timeout=60)
+    return result.returncode, result.stdout + result.stderr, json.loads(receipt.read_text()) if receipt.exists() else None
 
 
-def test_function_failure_is_executed_and_propagated(tmp_path):
-    code, output = run_fixture(tmp_path, {
-        "test_a_failure.py": "def test_recovery():\n    raise AssertionError('RECOVERY_EXECUTED')\n",
-        "test_z_success.py": "print('SCRIPT_EXECUTED')\n",
-    })
-    assert code != 0, output
-    assert "RECOVERY_EXECUTED" in output
-    assert "test_z_success.py" in output and "1 passed, 1 failed" in output
+@pytest.mark.parametrize("source", [
+    "class TestProbe:\n    def test_failure(self):\n        assert False, 'CLASS_FAILURE'\n",
+    "def test_failure():\n    assert False\nif __name__ == '__main__':\n    pass\n",
+    "def test_failure():\n    assert False\nif __name__ == '__main__':\n    try: test_failure()\n    except AssertionError: pass\n",
+    "async def test_failure():\n    assert False\nif __name__ == '__main__':\n    test_failure()\n",
+    "import sys\ndef test_failure():\n    assert False\nif __name__ == '__main__':\n    sys.exit(0)\n    test_failure()\n",
+    "def test_hidden(): pass\ntest_hidden.__test__ = False\n",
+    "import pytest\n@pytest.mark.skip\ndef test_skip(): pass\n",
+    "raise RuntimeError('COLLECTION_FAILURE')\ndef test_case(): pass\n",
+    "def broken(:\n",
+])
+def test_invalid_or_failing_pytest_lanes_fail(tmp_path, source):
+    rc, output, receipt = run_fixture(tmp_path, {"test_case.py": source})
+    assert rc != 0, output
+    assert receipt["complete"] and receipt["failed"] == 1
 
 
-def test_function_suite_gets_pytest_fixtures(tmp_path):
-    code, output = run_fixture(tmp_path, {
-        "test_fixture.py": ("from pathlib import Path\ndef test_compile(tmp_path):\n"
-                            "    assert tmp_path.is_dir()\n"
-                            "    Path('fixture-ran.txt').write_text('collected')\n"),
-    })
-    assert code == 0, output
-    assert "0 script suites, 1 pytest suites" in output
-    assert "1 passed, 0 failed" in output
-    assert (tmp_path / "fixture-ran.txt").read_text() == "collected"
+def test_both_lanes_independent(tmp_path):
+    source = "from pathlib import Path\ndef test_case(): assert False\nif __name__ == '__main__': Path('script-ran').write_text('yes')\n"
+    rc, output, receipt = run_fixture(tmp_path, {"test_case.py": source}, {"test_case.py": "both"})
+    assert rc != 0, output
+    assert (tmp_path / "script-ran").is_file()
+    assert [x["pass"] for x in receipt["results"][0]["lanes"]] == [False, True]
 
 
-def test_guarded_script_runs_once(tmp_path):
-    code, output = run_fixture(tmp_path, {
-        "test_guarded.py": r"""from pathlib import Path
-def test_contract():
-    counter = Path('counter.txt')
-    counter.write_text(counter.read_text() + 'called\n' if counter.exists() else 'called\n')
-if __name__ == '__main__':
-    test_contract()
-""",
-    })
-    assert code == 0, output
-    assert "1 script suites, 0 pytest suites" in output
-    assert (tmp_path / "counter.txt").read_text() == "called\n"
+def test_valid_both_lanes(tmp_path):
+    source = "from pathlib import Path\ndef test_case(): assert True\ndef main(): Path('script-ran').write_text('yes')\nif __name__ == '__main__': raise SystemExit(main())\n"
+    rc, output, receipt = run_fixture(tmp_path, {"test_case.py": source}, {"test_case.py": "both"})
+    assert rc == 0, output
+    assert (tmp_path / "script-ran").is_file()
+    assert receipt["results"][0]["lanes"][0]["junit"]["passed"] == 1
 
 
-def test_script_failure_still_propagates(tmp_path):
-    code, output = run_fixture(tmp_path, {
-        "test_script.py": "raise AssertionError('SCRIPT_FAILURE')\n",
-    })
-    assert code != 0 and "SCRIPT_FAILURE" in output
-    assert "0 passed, 1 failed" in output
+def test_script_failure_and_success_are_recorded(tmp_path):
+    suites = {"test_a.py": "raise AssertionError('SCRIPT_FAILURE')\n", "test_b.py": "print('SCRIPT_EXECUTED')\n"}
+    rc, output, receipt = run_fixture(tmp_path, suites, {n: "script" for n in suites})
+    assert rc != 0 and "SCRIPT_FAILURE" in output
+    assert receipt["complete"] and receipt["passed"] == receipt["failed"] == 1
+    assert "assertion coverage not certified" in receipt["results"][1]["lanes"][0]["scope"]
 
 
-def test_syntax_error_is_a_failed_suite(tmp_path):
-    code, output = run_fixture(tmp_path, {"test_syntax.py": "def broken(:\n"})
-    assert code != 0 and "SyntaxError" in output
-    assert "0 passed, 1 failed" in output
+def test_new_empty_script_is_not_implicitly_trusted(tmp_path):
+    rc, output, receipt = run_fixture(tmp_path, {"test_empty.py": "print('nothing')\n"})
+    assert rc != 0 and receipt["failed"] == 1
 
 
-def test_collection_error_is_a_failed_suite(tmp_path):
-    code, output = run_fixture(tmp_path, {
-        "test_import.py": "raise RuntimeError('COLLECTION_FAILURE')\ndef test_case():\n    pass\n",
-    })
-    assert code != 0 and "COLLECTION_FAILURE" in output
-    assert "0 passed, 1 failed" in output
+def test_contract_hash_mismatch_fails_closed(tmp_path):
+    rc, output, receipt = run_fixture(tmp_path, {"test_case.py": "pass\n"}, {"test_case.py": "script"}, corrupt=True)
+    assert rc != 0 and "contract mismatch" in output and receipt is None
 
 
-def test_empty_pytest_collection_is_a_failed_suite(tmp_path):
-    code, output = run_fixture(tmp_path, {
-        "test_uncollected.py": "def test_case():\n    pass\ntest_case.__test__ = False\n",
-    })
-    assert code != 0 and "no tests ran" in output
-    assert "0 passed, 1 failed" in output
+def test_pytest_fixtures_and_receipt(tmp_path):
+    rc, output, receipt = run_fixture(tmp_path, {"test_case.py": "def test_case(tmp_path): assert tmp_path.is_dir()\n"})
+    assert rc == 0, output
+    lane = receipt["results"][0]["lanes"][0]
+    assert lane["junit"]["passed"] == 1 and lane["junit_sha256"]
 
 
-def test_missing_pytest_fails_with_install_instruction(tmp_path):
-    code, output = run_fixture(tmp_path, {
-        "test_case.py": "def test_case():\n    pass\n",
-    }, without_pytest=True)
-    assert code != 0 and "python -m pip install -r tests/requirements.txt" in output
-    assert "passed" not in output
+def test_missing_pytest(tmp_path):
+    rc, output, receipt = run_fixture(tmp_path, {"test_case.py": "def test_case(): pass\n"}, without_pytest=True)
+    assert rc != 0 and "pip install -r" in output and receipt is None
 
 
-def test_no_suites_is_an_error(tmp_path):
-    code, output = run_fixture(tmp_path, {})
-    assert code != 0 and "no Tiny Database test suites found" in output
-
-
-def test_class_only_failure_is_collected(tmp_path):
-    code, output = run_fixture(tmp_path, {
-        "test_class.py": "class TestProbe:\n    def test_failure(self):\n        assert False, 'CLASS_FAILURE'\n",
-    })
-    assert code != 0 and "CLASS_FAILURE" in output
-    assert "0 passed, 1 failed" in output
-
-
-def test_guard_omitting_function_fails_closed(tmp_path):
-    code, output = run_fixture(tmp_path, {
-        "test_mixed.py": "def test_omitted():\n    assert False\nif __name__ == '__main__':\n    print('entry point')\n",
-    })
-    assert code != 0 and "ambiguous guarded test suite" in output
+def test_no_suites(tmp_path):
+    rc, output, receipt = run_fixture(tmp_path, {})
+    assert rc != 0 and "no Tiny Database test suites found" in output

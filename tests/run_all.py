@@ -1,167 +1,146 @@
-import ast
-import glob
+"""Run explicit legacy entry points and collect Python tests independently.
+
+A script exit receipt is not evidence of assertion coverage. Pytest lanes require
+nonempty passing JUnit evidence. No fallback to script when collection fails.
+"""
+import hashlib
 import importlib.util
+import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import xml.etree.ElementTree as ET
+
+
+def digest(path):
+    return hashlib.sha256(path.read_text(encoding="utf-8").encode()).hexdigest()
+
+
+def execution_plan(base):
+    suites = sorted(base.glob("test_*.py"))
+    if not suites:
+        raise ValueError("no Tiny Database test suites found")
+    contract = base / "suite_contract.json"
+    data = json.loads(contract.read_text(encoding="utf-8")) if contract.exists() else {"schema": 1, "legacy": {}}
+    if data.get("schema") != 1 or not isinstance(data.get("legacy"), dict):
+        raise ValueError("invalid suite contract")
+    legacy = data["legacy"]
+    if not set(legacy) <= {p.name for p in suites}:
+        raise ValueError("stale suite contract entry")
+    plan = []
+    for path in suites:
+        item = legacy.get(path.name)
+        if item is None:
+            plan.append((path, "pytest"))
+            continue
+        if item.get("mode") not in ("script", "both") or item.get("sha256") != digest(path):
+            raise ValueError("legacy suite contract mismatch: " + path.name)
+        plan.append((path, item["mode"]))
+    return plan
 
 
 def ensure_test_executable_compatibility():
-    """Make legacy Windows-oriented test paths work with Unix CMake layouts."""
-    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    native_exe = os.path.join(repo_root, "build", "tinydb")
-    compat_exe = os.path.join(repo_root, "build", "Debug", "tinydb.exe")
-
-    if os.name == "nt" or os.path.exists(compat_exe) or not os.path.exists(native_exe):
+    """Refresh the Unix legacy Debug alias from the current root executable."""
+    root = Path(__file__).resolve().parent.parent
+    native = root / "build" / "tinydb"
+    compat = root / "build" / "Debug" / "tinydb.exe"
+    if os.name == "nt" or not native.is_file():
         return
-
-    os.makedirs(os.path.dirname(compat_exe), exist_ok=True)
+    compat.parent.mkdir(parents=True, exist_ok=True)
+    if compat.is_symlink():
+        if compat.resolve() != native.resolve():
+            raise ValueError("unexpected legacy executable symlink")
+        return
+    if compat.exists():
+        if not compat.is_file() or hashlib.sha256(compat.read_bytes()).digest() != hashlib.sha256(native.read_bytes()).digest():
+            raise ValueError("stale legacy executable; use a clean build directory")
+        return
     try:
-        os.symlink(native_exe, compat_exe)
+        compat.symlink_to(native)
     except (OSError, NotImplementedError):
-        shutil.copy2(native_exe, compat_exe)
+        shutil.copy2(native, compat)
 
 
-def _main_guard(node):
-    if not isinstance(node, ast.If) or not isinstance(node.test, ast.Compare):
-        return False
-    comparison = node.test
-    if len(comparison.ops) != 1 or not isinstance(comparison.ops[0], ast.Eq):
-        return False
-    left, right = comparison.left, comparison.comparators[0]
-    return any(isinstance(name, ast.Name) and name.id == "__name__"
-               and isinstance(value, ast.Constant) and value.value == "__main__"
-               for name, value in ((left, right), (right, left)))
+def junit_counts(path):
+    root = ET.parse(path).getroot()
+    cases = list(root.iter("testcase"))
+    counts = {"tests": len(cases), "passed": 0, "failed": 0, "skipped": 0}
+    for case in cases:
+        if case.find("failure") is not None or case.find("error") is not None:
+            counts["failed"] += 1
+        elif case.find("skipped") is not None:
+            counts["skipped"] += 1
+        else:
+            counts["passed"] += 1
+    return counts
 
 
-def _direct_calls(statements):
-    """Recognize explicit calls, not calls hidden inside conditional branches."""
-    names = set()
-    for statement in statements:
-        if isinstance(statement, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
-            break
-        if isinstance(statement, ast.Try):
-            names.update(_direct_calls(statement.body))
-        if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
-            func = statement.value.func
-            if isinstance(func, ast.Name):
-                names.add(func.id)
-            elif (isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)):
-                names.add(func.value.id + "." + func.attr)
-    return names
-
-
-def uses_pytest(test_file):
-    """Collect unguarded tests; reject ambiguous mixed entry-point suites."""
-    with open(test_file, encoding="utf-8") as source:
-        try:
-            module = ast.parse(source.read(), filename=test_file)
-        except SyntaxError:
-            return False
-
-    functions = {node.name: node for node in module.body
-                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
-    tests = {name for name in functions if name.startswith("test_")}
-    classes = [node for node in module.body if isinstance(node, ast.ClassDef)
-               and (node.name.startswith("Test") or any(
-                   isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
-                   and child.name.startswith("test_") for child in node.body))]
-    guards = [node for node in module.body if _main_guard(node)]
-    if not guards:
-        return bool(tests or classes)
-    if not tests and not classes:
-        return False
-
-    calls = set()
-    for guard in guards:
-        calls.update(_direct_calls(guard.body))
-    # Preserve established main() entry points where every test is explicitly called.
-    pending = list(calls & functions.keys())
-    visited = set()
-    while pending:
-        name = pending.pop()
-        if name in visited:
-            continue
-        visited.add(name)
-        nested = _direct_calls(functions[name].body)
-        calls.update(nested)
-        pending.extend(nested & functions.keys() - visited)
-
-    def is_unittest_class(node):
-        return any((isinstance(base, ast.Name) and base.id == "TestCase")
-                   or (isinstance(base, ast.Attribute) and base.attr == "TestCase"
-                       and isinstance(base.value, ast.Name) and base.value.id == "unittest")
-                   for base in node.bases)
-
-    if (tests <= calls and (not classes or
-            ("unittest.main" in calls and all(is_unittest_class(c) for c in classes)))):
-        return False
-    raise ValueError("ambiguous guarded test suite: " + os.path.basename(test_file)
-                     + "; make every script test explicit or remove the main guard for pytest")
+def run_lane(path, lane, directory, env):
+    command = [sys.executable, str(path)]
+    xml = directory / (path.stem + ".xml")
+    if lane == "pytest":
+        command = [sys.executable, "-m", "pytest", "-q", "-o", "addopts=", "-W", "error::pytest.PytestUnhandledCoroutineWarning", "--junitxml", str(xml), str(path)]
+    record = {"lane": lane, "command": command, "source_sha256": digest(path)}
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
+        record.update(returncode=result.returncode, stdout=result.stdout, stderr=result.stderr)
+        record["pass"] = result.returncode == 0
+        if lane == "pytest":
+            counts = junit_counts(xml) if xml.is_file() else {"tests": 0, "passed": 0, "failed": 0, "skipped": 0}
+            record["junit"] = counts
+            record["junit_sha256"] = hashlib.sha256(xml.read_bytes()).hexdigest() if xml.is_file() else None
+            record["pass"] = record["pass"] and counts["passed"] > 0 and counts["failed"] == 0
+        else:
+            record["scope"] = "legacy process exit only; assertion coverage not certified"
+    except (OSError, ET.ParseError, ValueError) as exc:
+        record.update({"pass": False, "error": str(exc)})
+    return record
 
 
 def main():
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    test_files = sorted(glob.glob(os.path.join(base_dir, "test_*.py")))
+    base = Path(__file__).resolve().parent
     try:
-        pytest_files = {path for path in test_files if uses_pytest(path)}
-    except ValueError as exc:
+        plan = execution_plan(base)
+        if any(mode != "script" for _, mode in plan) and importlib.util.find_spec("pytest") is None:
+            raise ValueError("pytest required; python -m pip install -r tests/requirements.txt")
+        ensure_test_executable_compatibility()
+    except (OSError, ValueError, TypeError, AttributeError) as exc:
         print(f"FAIL: {exc}")
-        sys.exit(1)
-
-    if not test_files:
-        print("FAIL: no Tiny Database test suites found")
-        sys.exit(1)
-    if pytest_files and importlib.util.find_spec("pytest") is None:
-        print("FAIL: function suites require pytest; install test dependencies with:")
-        print("python -m pip install -r tests/requirements.txt")
-        sys.exit(1)
-
-    ensure_test_executable_compatibility()
-
-    print(f"==================================================")
-    print(f"Running {len(test_files)} Tiny Database test suites...")
-    print(f"{len(test_files) - len(pytest_files)} script suites, "
-          f"{len(pytest_files)} pytest suites")
-    print(f"==================================================")
-
-    passed = 0
-    failed = 0
-    start_time = time.time()
-
-    for test_file in test_files:
-        name = os.path.basename(test_file)
-        print(f"Running {name:<32} ... ", end="", flush=True)
-        t0 = time.time()
-        command = [sys.executable, test_file]
-        if test_file in pytest_files:
-            command = [sys.executable, "-m", "pytest", "-q", test_file]
-        res = subprocess.run(command, capture_output=True, text=True)
-        dt = time.time() - t0
-
-        if res.returncode == 0:
-            print(f"PASS ({dt:.2f}s)")
-            if test_file in pytest_files:
-                print(res.stdout, end="")
-            passed += 1
-        else:
-            print(f"FAIL ({dt:.2f}s)")
-            print("----------------- STDOUT -----------------")
-            print(res.stdout)
-            print("----------------- STDERR -----------------")
-            print(res.stderr)
-            print("------------------------------------------")
-            failed += 1
-
-    print(f"==================================================")
-    print(f"Summary: {passed} passed, {failed} failed in {time.time() - start_time:.2f}s")
-    print(f"==================================================")
-
-    if failed > 0:
-        sys.exit(1)
+        return 1
+    env = os.environ.copy()
+    env.pop("PYTEST_ADDOPTS", None)
+    env.pop("PYTEST_PLUGINS", None)
+    results = []
+    passed = failed = 0
+    start = time.time()
+    with tempfile.TemporaryDirectory(prefix="tinydb-suite-") as td:
+        directory = Path(td)
+        for path, mode in plan:
+            print(f"Running {path.name:<32} [{mode}] ... ", end="", flush=True)
+            lanes = ("pytest", "script") if mode == "both" else (mode,)
+            records = [run_lane(path, lane, directory, env) for lane in lanes]
+            ok = all(r["pass"] for r in records)
+            print("PASS" if ok else "FAIL")
+            for record in records:
+                if not record["pass"]:
+                    print(record.get("stdout", ""), record.get("stderr", ""), record.get("error", ""))
+            passed += int(ok)
+            failed += int(not ok)
+            results.append({"suite": path.name, "mode": mode, "pass": ok, "lanes": records})
+            receipt = {"schema": 1, "complete": len(results) == len(plan), "planned": len(plan), "passed": passed, "failed": failed, "results": results}
+            output = os.environ.get("TINYDB_SUITE_RECEIPT")
+            if output:
+                dest = Path(output)
+                temp = dest.with_name(dest.name + ".tmp")
+                temp.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+                temp.replace(dest)
+    print(f"Summary: {passed} passed, {failed} failed in {time.time() - start:.2f}s")
+    return int(failed != 0)
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
