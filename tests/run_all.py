@@ -13,11 +13,13 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 import xml.etree.ElementTree as ET
 
 
 def digest(path):
-    return hashlib.sha256(path.read_text(encoding="utf-8").encode()).hexdigest()
+    # Deliberately normalize only CRLF to LF for checkout portability.
+    return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
 
 
 def execution_plan(base):
@@ -35,11 +37,11 @@ def execution_plan(base):
     for path in suites:
         item = legacy.get(path.name)
         if item is None:
-            plan.append((path, "pytest"))
+            plan.append((path, "pytest", digest(path)))
             continue
         if item.get("mode") not in ("script", "both") or item.get("sha256") != digest(path):
             raise ValueError("legacy suite contract mismatch: " + path.name)
-        plan.append((path, item["mode"]))
+        plan.append((path, item["mode"], item["sha256"]))
     return plan
 
 
@@ -48,7 +50,11 @@ def ensure_test_executable_compatibility():
     root = Path(__file__).resolve().parent.parent
     native = root / "build" / "tinydb"
     compat = root / "build" / "Debug" / "tinydb.exe"
-    if os.name == "nt" or not native.is_file():
+    if os.name == "nt":
+        return
+    if not native.is_file():
+        if compat.exists() or compat.is_symlink():
+            raise ValueError("legacy executable exists without current native executable")
         return
     compat.parent.mkdir(parents=True, exist_ok=True)
     if compat.is_symlink():
@@ -79,21 +85,48 @@ def junit_counts(path):
     return counts
 
 
-def run_lane(path, lane, directory, env):
+def execution_complete(report):
+    items = report.get("collected", [])
+    results = report.get("reports", {})
+    return (report.get("collection_finished") is True
+            and report.get("exitstatus") == 0
+            and bool(items) and len(set(items)) == len(items)
+            and set(items) == set(results)
+            and all(x.get("teardown") == "passed"
+                    and x.get("setup") in ("passed", "skipped")
+                    and (x.get("call") in ("passed", "skipped") or x.get("setup") == "skipped")
+                    for x in results.values())
+            and any(x.get("call") == "passed" for x in results.values()))
+
+
+def run_lane(path, lane, directory, env, expected):
     command = [sys.executable, str(path)]
     xml = directory / (path.stem + ".xml")
+    internal = directory / (path.stem + ".execution.json")
+    env = env.copy()
     if lane == "pytest":
-        command = [sys.executable, "-m", "pytest", "-q", "-o", "addopts=", "-W", "error::pytest.PytestUnhandledCoroutineWarning", "--junitxml", str(xml), str(path)]
-    record = {"lane": lane, "command": command, "source_sha256": digest(path)}
+        env["TINYDB_PYTEST_INTERNAL_RECEIPT"] = str(internal)
+        env["PYTHONPATH"] = str(path.parent) + os.pathsep + env.get("PYTHONPATH", "")
+        command = [sys.executable, "-m", "pytest", "-q", "-o", "addopts=",
+                   "-W", "error::RuntimeWarning", "-W", "error::pytest.PytestUnraisableExceptionWarning",
+                   "-p", "tinydb_receipt_plugin", "--junitxml", str(xml), str(path)]
+    record = {"lane": lane, "command": command, "source_sha256": digest(path),
+              "source_hash_algorithm": "sha256-crlf-normalized-to-lf"}
+    if record["source_sha256"] != expected:
+        return dict(record, **{"pass": False, "error": "source changed before execution"})
     try:
         result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace", env=env)
         record.update(returncode=result.returncode, stdout=result.stdout, stderr=result.stderr)
-        record["pass"] = result.returncode == 0
+        record["pass"] = result.returncode == 0 and digest(path) == expected
         if lane == "pytest":
             counts = junit_counts(xml) if xml.is_file() else {"tests": 0, "passed": 0, "failed": 0, "skipped": 0}
+            execution = json.loads(internal.read_text(encoding="utf-8")) if internal.is_file() else {}
             record["junit"] = counts
             record["junit_sha256"] = hashlib.sha256(xml.read_bytes()).hexdigest() if xml.is_file() else None
-            record["pass"] = record["pass"] and counts["passed"] > 0 and counts["failed"] == 0
+            record["execution"] = execution
+            record["pass"] = (record["pass"] and counts["passed"] > 0 and counts["failed"] == 0
+                              and counts["tests"] == len(execution.get("collected", []))
+                              and execution_complete(execution))
         else:
             record["scope"] = "legacy process exit only; assertion coverage not certified"
     except (OSError, ET.ParseError, ValueError) as exc:
@@ -101,28 +134,44 @@ def run_lane(path, lane, directory, env):
     return record
 
 
+def publish(receipt):
+    output = os.environ.get("TINYDB_SUITE_RECEIPT")
+    if output:
+        dest = Path(output)
+        temp = dest.with_name(dest.name + "." + receipt["run_id"] + ".tmp")
+        temp.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+        temp.replace(dest)
+
+
 def main():
     base = Path(__file__).resolve().parent
+    receipt = {"schema": 1, "run_id": uuid.uuid4().hex, "complete": False,
+               "planned": 0, "passed": 0, "failed": 0, "results": []}
+    publish(receipt)
     try:
         plan = execution_plan(base)
-        if any(mode != "script" for _, mode in plan) and importlib.util.find_spec("pytest") is None:
+        if any(mode != "script" for _, mode, _ in plan) and importlib.util.find_spec("pytest") is None:
             raise ValueError("pytest required; python -m pip install -r tests/requirements.txt")
         ensure_test_executable_compatibility()
     except (OSError, ValueError, TypeError, AttributeError) as exc:
+        receipt["preflight_error"] = str(exc)
+        publish(receipt)
         print(f"FAIL: {exc}")
         return 1
     env = os.environ.copy()
     env.pop("PYTEST_ADDOPTS", None)
     env.pop("PYTEST_PLUGINS", None)
-    results = []
+    results = receipt["results"]
+    receipt["planned"] = len(plan)
+    publish(receipt)
     passed = failed = 0
     start = time.time()
     with tempfile.TemporaryDirectory(prefix="tinydb-suite-") as td:
         directory = Path(td)
-        for path, mode in plan:
+        for path, mode, expected in plan:
             print(f"Running {path.name:<32} [{mode}] ... ", end="", flush=True)
             lanes = ("pytest", "script") if mode == "both" else (mode,)
-            records = [run_lane(path, lane, directory, env) for lane in lanes]
+            records = [run_lane(path, lane, directory, env, expected) for lane in lanes]
             ok = all(r["pass"] for r in records)
             print("PASS" if ok else "FAIL")
             for record in records:
@@ -131,13 +180,8 @@ def main():
             passed += int(ok)
             failed += int(not ok)
             results.append({"suite": path.name, "mode": mode, "pass": ok, "lanes": records})
-            receipt = {"schema": 1, "complete": len(results) == len(plan), "planned": len(plan), "passed": passed, "failed": failed, "results": results}
-            output = os.environ.get("TINYDB_SUITE_RECEIPT")
-            if output:
-                dest = Path(output)
-                temp = dest.with_name(dest.name + ".tmp")
-                temp.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
-                temp.replace(dest)
+            receipt.update(complete=len(results) == len(plan), passed=passed, failed=failed)
+            publish(receipt)
     print(f"Summary: {passed} passed, {failed} failed in {time.time() - start:.2f}s")
     return int(failed != 0)
 

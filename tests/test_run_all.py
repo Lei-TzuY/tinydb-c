@@ -16,6 +16,7 @@ def run_fixture(tmp_path, suites, modes=None, without_pytest=False, corrupt=Fals
     tests = tmp_path / "tests"
     tests.mkdir()
     shutil.copyfile(RUNNER, tests / "run_all.py")
+    shutil.copyfile(RUNNER.with_name("tinydb_receipt_plugin.py"), tests / "tinydb_receipt_plugin.py")
     for name, source in suites.items():
         (tests / name).write_text(source, encoding="utf-8")
     legacy = {name: {"mode": mode, "sha256": hashlib.sha256(suites[name].encode()).hexdigest()}
@@ -24,6 +25,7 @@ def run_fixture(tmp_path, suites, modes=None, without_pytest=False, corrupt=Fals
         next(iter(legacy.values()))["sha256"] = "bad"
     (tests / "suite_contract.json").write_text(json.dumps({"schema": 1, "legacy": legacy}))
     receipt = tmp_path / "receipt.json"
+    receipt.write_text(json.dumps({"complete": True, "passed": 999}))
     environment = os.environ.copy()
     environment["TINYDB_SUITE_RECEIPT"] = str(receipt)
     command = [sys.executable]
@@ -45,6 +47,8 @@ def run_fixture(tmp_path, suites, modes=None, without_pytest=False, corrupt=Fals
     "import pytest\n@pytest.mark.skip\ndef test_skip(): pass\n",
     "raise RuntimeError('COLLECTION_FAILURE')\ndef test_case(): pass\n",
     "def broken(:\n",
+    "import pytest\ndef test_a(): pass\ndef test_b(): pytest.exit('premature', returncode=0)\ndef test_c(): assert False\n",
+    "async def helper(): pass\ndef test_case(): helper()\n",
 ])
 def test_invalid_or_failing_pytest_lanes_fail(tmp_path, source):
     rc, output, receipt = run_fixture(tmp_path, {"test_case.py": source})
@@ -83,7 +87,7 @@ def test_new_empty_script_is_not_implicitly_trusted(tmp_path):
 
 def test_contract_hash_mismatch_fails_closed(tmp_path):
     rc, output, receipt = run_fixture(tmp_path, {"test_case.py": "pass\n"}, {"test_case.py": "script"}, corrupt=True)
-    assert rc != 0 and "contract mismatch" in output and receipt is None
+    assert rc != 0 and "contract mismatch" in output and not receipt["complete"] and receipt["passed"] == 0
 
 
 def test_pytest_fixtures_and_receipt(tmp_path):
@@ -95,9 +99,17 @@ def test_pytest_fixtures_and_receipt(tmp_path):
 
 def test_missing_pytest(tmp_path):
     rc, output, receipt = run_fixture(tmp_path, {"test_case.py": "def test_case(): pass\n"}, without_pytest=True)
-    assert rc != 0 and "pip install -r" in output and receipt is None
+    assert rc != 0 and "pip install -r" in output and not receipt["complete"] and receipt["passed"] == 0
 
 
 def test_no_suites(tmp_path):
     rc, output, receipt = run_fixture(tmp_path, {})
     assert rc != 0 and "no Tiny Database test suites found" in output
+
+
+def test_earlier_script_cannot_change_later_authorized_source(tmp_path):
+    suites = {"test_a.py": "from pathlib import Path\nPath('tests/test_b.py').write_text('print(123)')\n",
+              "test_b.py": "print('original')\n"}
+    rc, output, receipt = run_fixture(tmp_path, suites, {n: "script" for n in suites})
+    assert rc != 0, output
+    assert receipt["results"][1]["lanes"][0]["error"] == "source changed before execution"
