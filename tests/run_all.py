@@ -106,6 +106,14 @@ def execution_complete(report):
             and any(x.get("call") == "passed" for x in results.values()))
 
 
+def junit_consistent(counts, execution):
+    phases = list(execution.get("reports", {}).values())
+    passed = sum(x.get("call") == "passed" for x in phases)
+    skipped = sum(x.get("setup") == "skipped" or x.get("call") == "skipped" for x in phases)
+    return (counts["tests"] == len(phases) and counts["passed"] == passed
+            and counts["skipped"] == skipped and counts["failed"] == 0)
+
+
 def run_lane(path, lane, directory, env, expected):
     cache = directory / (path.stem + "-" + lane + "-pycache")
     command = [sys.executable, "-X", "pycache_prefix=" + str(cache), "-B", str(path)]
@@ -135,6 +143,7 @@ def run_lane(path, lane, directory, env, expected):
             record["pass"] = (record["pass"] and counts["passed"] > 0 and counts["failed"] == 0
                               and counts["tests"] == len(execution.get("collected", []))
                               and execution_complete(execution)
+                              and junit_consistent(counts, execution)
                               and not coroutine_diagnostic(result.stdout + "\n" + result.stderr))
         else:
             record["scope"] = "legacy process exit only; assertion coverage not certified"

@@ -6,7 +6,7 @@ uses a fresh receipt filename, and requires matching ID, candidate, process exit
 A direct runner invocation is not release acceptance. Never accept an old receipt by filename alone.
 Legacy script lanes attest process exit, not assertions; pytest lanes attest collection, per-node phase
 reports and JUnit consistency, not assertion quality or exhaustive behavioral coverage. Source SHA-256
-normalizes CRLF to LF. Planned suites, modes, source digests and contract digest are compared at completion.
+normalizes CRLF to LF. Planned suites, modes, source digests and contract digest are compared at completion. The launcher also checks the suite inventory against the candidate Git tree; passing and skipped JUnit totals must reconcile with the node-phase reports.
 Coroutine diagnostics visible in pytest warning hooks or process output fail the pytest lane, including
 ordinary warning filters that downgrade errors to warnings. Deliberate warning suppression (ignore),
 forged artifacts, hostile test/plugin/interpreter code, adversarial filesystem races and transient

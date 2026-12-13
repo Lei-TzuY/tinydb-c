@@ -181,3 +181,27 @@ def test_external_invocation_binding(tmp_path):
     assert not validate(receipt, "c" * 32, "b" * 40, rc)
     assert not validate(receipt, "a" * 32, "c" * 40, rc)
     assert not validate(receipt, "a" * 32, "b" * 40, 1)
+
+
+def test_candidate_inventory_rejects_missing_tracked_suite(tmp_path):
+    from acceptance_runner import candidate_inventory, inventory_matches
+    root = tmp_path
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    (root / "tests").mkdir()
+    for name in ("test_a.py", "test_b.py"):
+        (root / "tests" / name).write_text("def test_case(): pass")
+    subprocess.run(["git", "add", "."], cwd=root, check=True)
+    tree = subprocess.check_output(["git", "write-tree"], cwd=root, text=True).strip()
+    expected = candidate_inventory(root, tree)
+    assert expected == ["test_a.py", "test_b.py"]
+    assert inventory_matches(root, expected)
+    (root / "tests/test_b.py").unlink()
+    assert not inventory_matches(root, expected)
+
+
+def test_junit_outcomes_must_match_node_phases():
+    from run_all import junit_consistent
+    execution = {"reports": {"a": {"setup": "passed", "call": "passed", "teardown": "passed"},
+                             "b": {"setup": "passed", "call": "passed", "teardown": "passed"}}}
+    assert junit_consistent({"tests": 2, "passed": 2, "skipped": 0, "failed": 0}, execution)
+    assert not junit_consistent({"tests": 2, "passed": 1, "skipped": 1, "failed": 0}, execution)

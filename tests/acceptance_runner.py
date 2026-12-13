@@ -30,6 +30,18 @@ def validate(receipt, invocation, candidate, process_rc):
     return True
 
 
+def candidate_inventory(root, candidate):
+    names = subprocess.check_output(
+        ["git", "ls-tree", "-r", "--name-only", candidate, "--", "tests"],
+        cwd=root, text=True).splitlines()
+    return sorted(Path(name).name for name in names
+                  if name.count("/") == 1 and name.startswith("tests/test_") and name.endswith(".py"))
+
+
+def inventory_matches(root, expected):
+    return sorted(p.name for p in (root / "tests").glob("test_*.py")) == expected
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--receipt-dir", required=True)
@@ -38,6 +50,9 @@ def main():
     candidate = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip()
     if subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=no"], cwd=root, text=True).strip():
         raise SystemExit("tracked worktree is dirty")
+    expected = candidate_inventory(root, candidate)
+    if not expected or not inventory_matches(root, expected):
+        raise SystemExit("candidate suite inventory mismatch")
     invocation = uuid.uuid4().hex
     directory = Path(args.receipt_dir).resolve()
     directory.mkdir(parents=True, exist_ok=True)
@@ -52,6 +67,8 @@ def main():
     try:
         receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
         ok = validate(receipt, invocation, candidate, result.returncode)
+        ok = ok and [x["suite"] for x in receipt.get("plan", [])] == expected
+        ok = ok and inventory_matches(root, expected)
         ok = ok and subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=root, text=True).strip() == candidate
         ok = ok and not subprocess.check_output(["git", "status", "--porcelain", "--untracked-files=no"], cwd=root, text=True).strip()
     except (OSError, ValueError, KeyError, TypeError):
