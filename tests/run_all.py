@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 import uuid
+import re
 import xml.etree.ElementTree as ET
 
 
@@ -85,11 +86,17 @@ def junit_counts(path):
     return counts
 
 
+def coroutine_diagnostic(text):
+    text = text.lower()
+    return "coroutine" in text and "was never awaited" in text
+
+
 def execution_complete(report):
     items = report.get("collected", [])
     results = report.get("reports", {})
     return (report.get("collection_finished") is True
             and report.get("exitstatus") == 0
+            and not any(coroutine_diagnostic(w["message"]) for w in report.get("warnings", []))
             and bool(items) and len(set(items)) == len(items)
             and set(items) == set(results)
             and all(x.get("teardown") == "passed"
@@ -128,7 +135,7 @@ def run_lane(path, lane, directory, env, expected):
             record["pass"] = (record["pass"] and counts["passed"] > 0 and counts["failed"] == 0
                               and counts["tests"] == len(execution.get("collected", []))
                               and execution_complete(execution)
-                              and not ("coroutine" in result.stderr.lower() and "was never awaited" in result.stderr.lower()))
+                              and not coroutine_diagnostic(result.stdout + "\n" + result.stderr))
         else:
             record["scope"] = "legacy process exit only; assertion coverage not certified"
     except (OSError, ET.ParseError, ValueError) as exc:
@@ -147,11 +154,21 @@ def publish(receipt):
 
 def run_suites():
     base = Path(__file__).resolve().parent
-    receipt = {"schema": 1, "run_id": uuid.uuid4().hex, "complete": False,
+    invocation = os.environ.get("TINYDB_INVOCATION_ID") or uuid.uuid4().hex
+    candidate = os.environ.get("TINYDB_CANDIDATE_SHA")
+    receipt = {"schema": 2, "run_id": invocation, "candidate_sha": candidate, "complete": False,
                "planned": 0, "passed": 0, "failed": 0, "results": []}
     publish(receipt)
     try:
+        if os.environ.get("TINYDB_SUITE_RECEIPT") and (
+                not re.fullmatch(r"[0-9a-f]{32}", invocation)
+                or not candidate or not re.fullmatch(r"[0-9a-f]{40}", candidate)):
+            raise ValueError("receipt requires externally supplied invocation ID and candidate SHA")
         plan = execution_plan(base)
+        contract = base / "suite_contract.json"
+        contract_hash = digest(contract) if contract.is_file() else None
+        receipt["plan"] = [{"suite": path.name, "mode": mode, "sha256": expected}
+                           for path, mode, expected in plan]
         if any(mode != "script" for _, mode, _ in plan) and importlib.util.find_spec("pytest") is None:
             raise ValueError("pytest required; python -m pip install -r tests/requirements.txt")
         ensure_test_executable_compatibility()
@@ -196,10 +213,18 @@ def run_suites():
                     results[index]["pass"] = False
                     passed -= 1
                     failed += 1
-        receipt.update(complete=True, passed=passed, failed=failed, final_source_drift=drift)
+        try:
+            final_plan = execution_plan(base)
+            inventory_changed = final_plan != plan or (
+                (digest(contract) if contract.is_file() else None) != contract_hash)
+        except (OSError, ValueError, TypeError, AttributeError):
+            inventory_changed = True
+        receipt.update(complete=True, passed=passed, failed=failed, final_source_drift=drift,
+                       inventory_changed=inventory_changed,
+                       accepted=failed == 0 and not inventory_changed)
         publish(receipt)
     print(f"Summary: {passed} passed, {failed} failed in {time.time() - start:.2f}s")
-    return int(failed != 0)
+    return int(failed != 0 or inventory_changed)
 
 
 def main():
@@ -209,6 +234,8 @@ def main():
     if not output:
         return run_suites()
     dest = Path(output).resolve()
+    # Use the same canonical destination throughout the invocation (including junction aliases).
+    os.environ["TINYDB_SUITE_RECEIPT"] = str(dest)
     lock = dest.with_name(dest.name + ".lock")
     try:
         with lock.open("x", encoding="utf-8") as handle:

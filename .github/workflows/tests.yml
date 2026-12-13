@@ -25,13 +25,11 @@ jobs:
       - name: Build
         run: cmake --build build --config Debug
       - name: Run all test suites
-        env:
-          TINYDB_SUITE_RECEIPT: suite-receipt.json
-        run: python tests/run_all.py
+        run: python tests/acceptance_runner.py --receipt-dir suite-receipts
       - name: Upload execution receipt
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: suite-receipt-${{ matrix.os }}
-          path: suite-receipt.json
+          path: suite-receipts/*.json
           if-no-files-found: error

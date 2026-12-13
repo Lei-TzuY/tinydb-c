@@ -41,6 +41,8 @@ def run_fixture(tmp_path, suites, modes=None, without_pytest=False, corrupt=Fals
         receipt.with_name(receipt.name + ".lock").write_text("existing-owner")
     environment = os.environ.copy()
     environment["TINYDB_SUITE_RECEIPT"] = str(receipt)
+    environment["TINYDB_INVOCATION_ID"] = "a" * 32
+    environment["TINYDB_CANDIDATE_SHA"] = "b" * 40
     command = [sys.executable]
     if without_pytest:
         command.append("-S")
@@ -155,3 +157,27 @@ def test_existing_receipt_owner_is_not_overwritten(tmp_path):
     assert rc != 0 and "already locked" in output
     assert receipt["passed"] == 999
     assert (tmp_path / "receipt.json.lock").read_text() == "existing-owner"
+
+
+def test_warning_filter_cannot_hide_coroutine(tmp_path):
+    source = "import pytest\nasync def helper(): pass\n@pytest.mark.filterwarnings('default::RuntimeWarning')\ndef test_case(): helper()\n"
+    rc, output, receipt = run_fixture(tmp_path, {"test_case.py": source})
+    assert rc != 0, output
+    assert receipt["failed"] == 1
+
+
+def test_new_suite_changes_final_inventory(tmp_path):
+    source = "from pathlib import Path\nPath('tests/test_new.py').write_text('def test_new(): assert False')\n"
+    rc, output, receipt = run_fixture(tmp_path, {"test_a.py": source}, {"test_a.py": "script"})
+    assert rc != 0, output
+    assert receipt["inventory_changed"] and not receipt["accepted"]
+
+
+def test_external_invocation_binding(tmp_path):
+    from acceptance_runner import validate
+    rc, output, receipt = run_fixture(tmp_path, {"test_case.py": "def test_case(): pass\n"})
+    assert rc == 0, output
+    assert validate(receipt, "a" * 32, "b" * 40, rc)
+    assert not validate(receipt, "c" * 32, "b" * 40, rc)
+    assert not validate(receipt, "a" * 32, "c" * 40, rc)
+    assert not validate(receipt, "a" * 32, "b" * 40, 1)
