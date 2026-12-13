@@ -100,14 +100,15 @@ def execution_complete(report):
 
 
 def run_lane(path, lane, directory, env, expected):
-    command = [sys.executable, str(path)]
+    cache = directory / (path.stem + "-" + lane + "-pycache")
+    command = [sys.executable, "-X", "pycache_prefix=" + str(cache), "-B", str(path)]
     xml = directory / (path.stem + ".xml")
     internal = directory / (path.stem + ".execution.json")
     env = env.copy()
     if lane == "pytest":
         env["TINYDB_PYTEST_INTERNAL_RECEIPT"] = str(internal)
         env["PYTHONPATH"] = str(path.parent) + os.pathsep + env.get("PYTHONPATH", "")
-        command = [sys.executable, "-m", "pytest", "-q", "-o", "addopts=",
+        command = [sys.executable, "-X", "pycache_prefix=" + str(cache), "-B", "-m", "pytest", "-q", "-o", "addopts=",
                    "-W", "error::RuntimeWarning", "-W", "error::pytest.PytestUnraisableExceptionWarning",
                    "-p", "tinydb_receipt_plugin", "--junitxml", str(xml), str(path)]
     record = {"lane": lane, "command": command, "source_sha256": digest(path),
@@ -126,7 +127,8 @@ def run_lane(path, lane, directory, env, expected):
             record["execution"] = execution
             record["pass"] = (record["pass"] and counts["passed"] > 0 and counts["failed"] == 0
                               and counts["tests"] == len(execution.get("collected", []))
-                              and execution_complete(execution))
+                              and execution_complete(execution)
+                              and not ("coroutine" in result.stderr.lower() and "was never awaited" in result.stderr.lower()))
         else:
             record["scope"] = "legacy process exit only; assertion coverage not certified"
     except (OSError, ET.ParseError, ValueError) as exc:
@@ -143,7 +145,7 @@ def publish(receipt):
         temp.replace(dest)
 
 
-def main():
+def run_suites():
     base = Path(__file__).resolve().parent
     receipt = {"schema": 1, "run_id": uuid.uuid4().hex, "complete": False,
                "planned": 0, "passed": 0, "failed": 0, "results": []}
@@ -180,10 +182,44 @@ def main():
             passed += int(ok)
             failed += int(not ok)
             results.append({"suite": path.name, "mode": mode, "pass": ok, "lanes": records})
-            receipt.update(complete=len(results) == len(plan), passed=passed, failed=failed)
+            receipt.update(complete=False, passed=passed, failed=failed)
             publish(receipt)
+        drift = []
+        for index, (path, mode, expected) in enumerate(plan):
+            try:
+                changed = digest(path) != expected
+            except OSError:
+                changed = True
+            if changed:
+                drift.append(path.name)
+                if results[index]["pass"]:
+                    results[index]["pass"] = False
+                    passed -= 1
+                    failed += 1
+        receipt.update(complete=True, passed=passed, failed=failed, final_source_drift=drift)
+        publish(receipt)
     print(f"Summary: {passed} passed, {failed} failed in {time.time() - start:.2f}s")
     return int(failed != 0)
+
+
+def main():
+    # Exclusive ownership for a shared output path. A stale lock after hard
+    # termination requires explicit operator cleanup; never steal it.
+    output = os.environ.get("TINYDB_SUITE_RECEIPT")
+    if not output:
+        return run_suites()
+    dest = Path(output).resolve()
+    lock = dest.with_name(dest.name + ".lock")
+    try:
+        with lock.open("x", encoding="utf-8") as handle:
+            handle.write(str(os.getpid()))
+    except FileExistsError:
+        print("FAIL: receipt destination already locked")
+        return 1
+    try:
+        return run_suites()
+    finally:
+        lock.unlink()
 
 
 if __name__ == "__main__":

@@ -12,7 +12,7 @@ import pytest
 RUNNER = Path(__file__).with_name("run_all.py")
 
 
-def run_fixture(tmp_path, suites, modes=None, without_pytest=False, corrupt=False):
+def run_fixture(tmp_path, suites, modes=None, without_pytest=False, corrupt=False, locked=False, prime_cache=False):
     tests = tmp_path / "tests"
     tests.mkdir()
     shutil.copyfile(RUNNER, tests / "run_all.py")
@@ -24,8 +24,21 @@ def run_fixture(tmp_path, suites, modes=None, without_pytest=False, corrupt=Fals
     if corrupt:
         next(iter(legacy.values()))["sha256"] = "bad"
     (tests / "suite_contract.json").write_text(json.dumps({"schema": 1, "legacy": legacy}))
+    if prime_cache:
+        source = tests / "test_case.py"
+        original = source.read_text()
+        passing = original.replace("False", "True ")
+        assert len(passing) == len(original)
+        source.write_text(passing)
+        timestamp = source.stat().st_mtime_ns
+        subprocess.run([sys.executable, "-m", "pytest", "-q", str(source)],
+                       cwd=tmp_path, capture_output=True, check=True, timeout=60)
+        source.write_text(original)
+        os.utime(source, ns=(timestamp, timestamp))
     receipt = tmp_path / "receipt.json"
     receipt.write_text(json.dumps({"complete": True, "passed": 999}))
+    if locked:
+        receipt.with_name(receipt.name + ".lock").write_text("existing-owner")
     environment = os.environ.copy()
     environment["TINYDB_SUITE_RECEIPT"] = str(receipt)
     command = [sys.executable]
@@ -113,3 +126,32 @@ def test_earlier_script_cannot_change_later_authorized_source(tmp_path):
     rc, output, receipt = run_fixture(tmp_path, suites, {n: "script" for n in suites})
     assert rc != 0, output
     assert receipt["results"][1]["lanes"][0]["error"] == "source changed before execution"
+
+
+def test_final_source_drift_rejects_prior_pass(tmp_path):
+    suites = {"test_a.py": "print('original')\n",
+              "test_b.py": "from pathlib import Path\nPath('tests/test_a.py').write_text('print(123)')\n"}
+    rc, output, receipt = run_fixture(tmp_path, suites, {n: "script" for n in suites})
+    assert rc != 0, output
+    assert receipt["final_source_drift"] == ["test_a.py"]
+    assert receipt["failed"] == 1
+
+
+def test_stale_assertion_rewrite_cache_cannot_mask_failure(tmp_path):
+    rc, output, receipt = run_fixture(tmp_path, {"test_case.py": "def test_case(): assert False\n"}, prime_cache=True)
+    assert rc != 0, output
+    assert receipt["failed"] == 1
+
+
+def test_shutdown_unawaited_coroutine_is_not_pass(tmp_path):
+    source = "pending = []\nasync def helper(): pass\ndef test_case(): pending.append(helper())\n"
+    rc, output, receipt = run_fixture(tmp_path, {"test_case.py": source})
+    assert rc != 0, output
+    assert receipt["failed"] == 1
+
+
+def test_existing_receipt_owner_is_not_overwritten(tmp_path):
+    rc, output, receipt = run_fixture(tmp_path, {"test_case.py": "def test_case(): pass\n"}, locked=True)
+    assert rc != 0 and "already locked" in output
+    assert receipt["passed"] == 999
+    assert (tmp_path / "receipt.json.lock").read_text() == "existing-owner"
